@@ -23,6 +23,14 @@ type Quota = {
   ts: number;
 };
 
+type SessionModelState = {
+  providerOverride?: string;
+  modelOverride?: string;
+  modelOverrideSource?: "auto" | "user";
+  modelOverrideFallbackOriginProvider?: string;
+  modelOverrideFallbackOriginModel?: string;
+};
+
 type Config = {
   enabled?: boolean;
   enabledChannels?: string[];
@@ -38,6 +46,8 @@ const recentBySession = new Map<string, Usage>();
 const recentOutputs: Usage[] = [];
 let quotaCache: Quota | null = null;
 let quotaFetchInFlight: Promise<Quota | null> | null = null;
+const sessionModelCache = new Map<string, { value: SessionModelState | null; ts: number }>();
+const SESSION_MODEL_CACHE_MS = 30000;
 
 // Track whether footer has already been appended for the current AI turn, per-session.
 // Reset on each llm_output (new turn boundary), set after first footer append.
@@ -123,6 +133,49 @@ function readPrimaryModel(): string {
   }
 }
 
+function agentIdFromSessionKey(sessionKey?: string): string | undefined {
+  const match = /^agent:([^:]+):/.exec(sessionKey ?? "");
+  return match?.[1];
+}
+
+function sessionStorePath(agentId: string): string {
+  return path.join(os.homedir(), ".openclaw", "gateways", "life", "state", "agents", agentId, "sessions", "sessions.json");
+}
+
+function readSessionModelState(sessionKey?: string): SessionModelState | null {
+  if (!sessionKey) return null;
+  const cached = sessionModelCache.get(sessionKey);
+  if (cached && Date.now() - cached.ts < SESSION_MODEL_CACHE_MS) return cached.value;
+
+  let value: SessionModelState | null = null;
+  const agentId = agentIdFromSessionKey(sessionKey);
+  if (agentId) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(sessionStorePath(agentId), "utf8"));
+      const entry = raw?.[sessionKey];
+      if (entry && typeof entry === "object") {
+        value = {
+          providerOverride: typeof entry.providerOverride === "string" ? entry.providerOverride : undefined,
+          modelOverride: typeof entry.modelOverride === "string" ? entry.modelOverride : undefined,
+          modelOverrideSource: entry.modelOverrideSource === "auto" || entry.modelOverrideSource === "user" ? entry.modelOverrideSource : undefined,
+          modelOverrideFallbackOriginProvider: typeof entry.modelOverrideFallbackOriginProvider === "string" ? entry.modelOverrideFallbackOriginProvider : undefined,
+          modelOverrideFallbackOriginModel: typeof entry.modelOverrideFallbackOriginModel === "string" ? entry.modelOverrideFallbackOriginModel : undefined
+        };
+      }
+    } catch {
+      value = null;
+    }
+  }
+
+  sessionModelCache.set(sessionKey, { value, ts: Date.now() });
+  while (sessionModelCache.size > 200) {
+    const oldest = sessionModelCache.keys().next().value;
+    if (!oldest) break;
+    sessionModelCache.delete(oldest);
+  }
+  return value;
+}
+
 function n(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
@@ -161,6 +214,10 @@ function modelLabel(provider?: string, model?: string): string {
   const m = model || "model";
   if (!provider || m.includes("/")) return m;
   return `${provider}/${m}`;
+}
+
+function sameModelRef(a?: string, b?: string): boolean {
+  return Boolean(a && b && a.trim().toLowerCase() === b.trim().toLowerCase());
 }
 
 function contextWindow(model?: string, provider?: string): number | undefined {
@@ -297,11 +354,26 @@ function buildFooterParts(usage: Usage | undefined, opts: { quota: Quota | null;
   if (opts.quota?.percent != null) parts.push(`${opts.quota.resetLabel ?? "5h"} ${opts.quota.percent}%`);
   parts.push(label);
 
-  // Fallback detection: compare actual model vs configured global primary
-  const primary = readPrimaryModel().toLowerCase();
-  if (primary && label.toLowerCase() !== primary) {
-    const reason = Number.isFinite(ctxPct) && ctxPct >= 100 ? 'context overflow' : 'provider error/timeout';
-    parts.unshift(`⚠️ 降级：${primary} → ${label}（${reason}）`);
+  const primary = readPrimaryModel();
+  const sessionModel = readSessionModelState(usage.sessionKey);
+  const selectedLabel = sessionModel?.modelOverride
+    ? modelLabel(sessionModel.providerOverride, sessionModel.modelOverride)
+    : undefined;
+  const fallbackOrigin = sessionModel?.modelOverrideFallbackOriginModel
+    ? modelLabel(sessionModel.modelOverrideFallbackOriginProvider, sessionModel.modelOverrideFallbackOriginModel)
+    : undefined;
+  const reason = Number.isFinite(ctxPct) && Number(ctxPct) >= 100 ? "context overflow" : "provider error/timeout";
+
+  if (sessionModel?.modelOverrideSource === "auto") {
+    parts.unshift(`⚠️ 自动降级：${fallbackOrigin ?? primary ?? "primary"} → ${selectedLabel ?? label}（${reason}）`);
+  } else if (sessionModel?.modelOverrideSource === "user") {
+    if (selectedLabel && !sameModelRef(selectedLabel, label)) {
+      parts.unshift(`⚠️ 自动降级：${selectedLabel} → ${label}（${reason}）`);
+    } else if (selectedLabel && primary && !sameModelRef(selectedLabel, primary)) {
+      parts.unshift(`📌 手动模型：${selectedLabel}`);
+    }
+  } else if (primary && !sameModelRef(label, primary)) {
+    parts.unshift(`模型切换：${primary} → ${label}（原因未知）`);
   }
 
   if (opts.appendSubagents) {

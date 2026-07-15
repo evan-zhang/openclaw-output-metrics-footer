@@ -11,7 +11,13 @@ Example footer:
 With model fallback:
 
 ```text
-⚠️ 降级：newapi-anthropic-vip/glm-latest-cloud → openai/gpt-5.5（provider error/timeout） · 🟡 ↑154k ↓112 · ctx 166k/272k 61% · openai/gpt-5.5
+⚠️ 自动降级：newapi-anthropic-vip/glm-latest-cloud → openai/gpt-5.5（provider error/timeout） · 🟡 ↑154k ↓112 · ctx 166k/272k 61% · openai/gpt-5.5
+```
+
+With a user-pinned session model:
+
+```text
+📌 手动模型：openai/gpt-5.5 · 🟢 ↑873 ↓169 · ctx 62k/272k 23% · openai/gpt-5.5
 ```
 
 ## Install
@@ -83,5 +89,7 @@ openclaw gateway restart
 
 - `↑` / `↓`: input and output tokens for the latest model call.
 - `ctx used/budget percent`: compiled context tokens divided by the runtime context budget.
-- `降级`: shown when the actual model differs from the configured primary model.
+- `自动降级`: shown only when OpenClaw marks the session model override as automatic fallback.
+- `手动模型`: shown when the session is explicitly pinned by `/model` or another user-driven override.
+- `模型切换`: shown when the model differs from the configured primary but no user/auto provenance is available.
 - `sub ↑/↓`: nearby subagent token usage when enabled and detected.
