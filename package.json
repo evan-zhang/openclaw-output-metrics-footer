@@ -1,16 +1,16 @@
 {
   "name": "openclaw-output-metrics-footer",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
-  "description": "Append compact context/token/quota metrics to OpenClaw text channel outputs.",
+  "description": "Append compact context/token metrics to OpenClaw text channel outputs.",
   "main": "index.ts",
   "openclaw": {
     "extensions": [
       "./index.ts"
     ],
     "compat": {
-      "pluginApi": ">=2026.3.24-beta.2",
-      "minGatewayVersion": "2026.4.23-beta.5"
+      "pluginApi": ">=2026.9.1",
+      "minGatewayVersion": "2026.9.1"
     }
   }
 }
