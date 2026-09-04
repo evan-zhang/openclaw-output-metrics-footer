@@ -1,18 +1,22 @@
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
 
-// v0.4.0 — SDK minimal fix layer (see plans/footer-plugin-upgrade-v1.md §3):
-//   1. All data sources go through the plugin SDK runtime API. Zero file reads,
-//      zero SQLite queries (fixes the three dead hardcoded paths from v0.3).
-//   2. Codex quota fetch removed entirely: no OAuth token handling, no outbound
-//      network calls. Quota fields are omitted (no placeholder data).
-//   3. Context window resolved dynamically: runtime contextTokenBudget first,
-//      then models.providers[*].models[].contextWindow from runtime config.
-//   4. Plain-text footer (no italic markdown), staged shrink near the 3800
-//      char limit instead of dropping the whole footer line.
-//   5. Structured skip logging on every skip path (root-cause fix for v0.3's
-//      silent degradation).
-// Kept from v0.3 for v0.5.0 migration: llm_output capture, message_sending +
-// before_dispatch append paths, per-session footer-once map.
+// v0.5.0 — usageState migration layer (see plans/footer-plugin-upgrade-v1.md §3):
+//   1. Primary hook is now `reply_payload_sending`, consuming the per-turn
+//      `usageState` snapshot (model/usage/context/fallback/cost/duration).
+//      `message_sending` remains as the fallback channel for deliveries where
+//      usageState is absent (durable replay / no run correlation).
+//   2. Fallback annotation from usageState (fallbackUsed/requested/resolvedRef);
+//      cost (turnUsd) and duration (durationMs) rendered when present
+//      (showCost/showDuration config, default on). Fields verified against the
+//      2026.9.1 plugin-entry .d.ts contract.
+//   3. runId consumption set shared across hooks + content dedup — prevents
+//      double-appends when both outbound hooks observe the same message.
+//   4. Media-only / caption-less payloads are skipped with a structured log;
+//      the spoken transcript is never rewritten.
+//   5. The legacy `before_dispatch` outbound append is removed (current API
+//      treats it as an inbound claim seam).
+// llm_output capture stays as a hard constraint: it feeds the fallback path
+// and subagent usage aggregation.
 
 type Usage = {
   provider?: string;
@@ -25,6 +29,22 @@ type Usage = {
   ts: number;
   sessionKey?: string;
   contextTokenBudget?: number;
+};
+
+// Defensive mirror of PluginHookReplyUsageState (2026.9.1).
+type UsageStateLike = {
+  provider?: string;
+  model?: string;
+  resolvedRef?: string;
+  requested?: string;
+  fallbackUsed?: boolean;
+  overrideSource?: string;
+  turnUsd?: number;
+  durationMs?: number;
+  contextTokenBudget?: number;
+  contextUsedTokens?: number;
+  usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number };
+  lastUsage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; total?: number };
 };
 
 type SessionModelState = {
@@ -43,26 +63,30 @@ type Config = {
   cacheMs?: number;
   contextReserveTokens?: number;
   appendSubagents?: boolean;
+  showCost?: boolean;
+  showDuration?: boolean;
 };
 
 const FOOTER_LIMIT = 3800;
+const USAGE_STALE_MS = 5 * 60 * 1000;
 
 const recentBySession = new Map<string, Usage>();
 const recentOutputs: Usage[] = [];
 const sessionModelCache = new Map<string, { value: SessionModelState | null; ts: number }>();
 const SESSION_MODEL_CACHE_MS = 30000;
 
-// v0.5.0 will replace this with runId-based turn alignment.
+// Turn-boundary guards. runId is exact for reply_payload_sending; the
+// session-scoped map (with timeout fallback) covers hooks without runId.
 const footerConsumedPerSession = new Map<string, number>();
 const FOOTER_TURN_TIMEOUT_MS = 120000;
+const footerByRun = new Map<string, number>();
+const RUN_TTL_MS = 5 * 60 * 1000;
 
-// Runtime API captured at registration; used for config + session reads.
 let runtimeApi: any = null;
 
 function logSkip(reason: string, detail: Record<string, unknown>, level: "debug" | "info" = "debug") {
   try {
-    const logger = runtimeApi?.logger;
-    logger?.[level]?.(`[output-metrics-footer] skip: ${reason}`, detail);
+    runtimeApi?.logger?.[level]?.(`[output-metrics-footer] skip: ${reason}`, detail);
   } catch {
     // logging must never break the pipeline
   }
@@ -88,12 +112,33 @@ function resetFooterForSession(sessionKey?: string) {
   else footerConsumedPerSession.clear();
 }
 
+function isRunConsumed(runId?: string): boolean {
+  if (!runId) return false;
+  const ts = footerByRun.get(runId);
+  if (!ts) return false;
+  if (Date.now() - ts > RUN_TTL_MS) {
+    footerByRun.delete(runId);
+    return false;
+  }
+  return true;
+}
+
+function markRunConsumed(runId?: string) {
+  if (!runId) return;
+  footerByRun.set(runId, Date.now());
+  while (footerByRun.size > 500) {
+    const oldest = footerByRun.keys().next().value;
+    if (!oldest) break;
+    footerByRun.delete(oldest);
+  }
+}
+
 function agentIdFromSessionKey(sessionKey?: string): string | undefined {
   const match = /^agent:([^:]+):/.exec(sessionKey ?? "");
   return match?.[1];
 }
 
-// --- SDK data sources (replaces v0.3 raw file reads) ---
+// --- SDK data sources (v0.4.0) ---
 
 function readPrimaryModel(agentId?: string): string {
   try {
@@ -177,6 +222,19 @@ function fmt(v?: number): string {
   return String(Math.round(x));
 }
 
+function costFmt(v?: number): string | undefined {
+  if (!Number.isFinite(v) || Number(v) <= 0) return undefined;
+  return `$${Number(v) >= 0.01 ? Number(v).toFixed(3) : Number(v).toFixed(4)}`;
+}
+
+function durFmt(ms?: number): string | undefined {
+  if (!Number.isFinite(ms) || Number(ms) <= 0) return undefined;
+  const x = Number(ms);
+  if (x >= 60000) return `${Math.floor(x / 60000)}m${Math.round((x % 60000) / 1000)}s`;
+  if (x >= 1000) return `${(x / 1000).toFixed(1)}s`;
+  return `${Math.round(x)}ms`;
+}
+
 function colorForUsage(percent?: number): string {
   if (!Number.isFinite(percent)) return "⚪";
   if (Number(percent) >= 70) return "🔴";
@@ -194,12 +252,16 @@ function sameModelRef(a?: string, b?: string): boolean {
   return Boolean(a && b && a.trim().toLowerCase() === b.trim().toLowerCase());
 }
 
-// --- usage aggregation ---
+// --- captured-usage aggregation (fallback path) ---
 
 function latestUsage(sessionKey?: string): Usage | undefined {
-  // Strict session isolation: show nothing rather than another session's data.
   if (!sessionKey) return undefined;
-  return recentBySession.get(sessionKey);
+  const u = recentBySession.get(sessionKey);
+  if (u && Date.now() - u.ts > USAGE_STALE_MS) {
+    recentBySession.delete(sessionKey);
+    return undefined;
+  }
+  return u;
 }
 
 function aggregateSubagents(root: Usage | undefined, cacheMs: number): { input: number; output: number } | null {
@@ -217,9 +279,41 @@ function aggregateSubagents(root: Usage | undefined, cacheMs: number): { input: 
   return input || output ? { input, output } : null;
 }
 
-// --- footer construction (pure) ---
+// --- footer construction (pure functions) ---
 
-function buildFooterParts(usage: Usage, opts: { appendSubagents: boolean; cacheMs: number }): string[] {
+// Primary: per-turn usageState snapshot.
+function buildPartsFromUsageState(us: UsageStateLike, opts: { showCost: boolean; showDuration: boolean }): string[] {
+  const label = us.resolvedRef || modelLabel(us.provider, us.model);
+  const callUsage = us.lastUsage ?? us.usage ?? {};
+  const aggUsage = us.usage ?? {};
+  const used = us.contextUsedTokens ?? Math.max(0, (aggUsage.input ?? 0) + (aggUsage.cacheRead ?? 0) + (aggUsage.cacheWrite ?? 0));
+  const win = us.contextTokenBudget && us.contextTokenBudget > 0
+    ? us.contextTokenBudget
+    : contextWindowFromConfig(us.provider, us.model);
+  const ctxPct = win ? Math.round((used / win) * 100) : undefined;
+
+  const parts = [
+    `${colorForUsage(ctxPct)} ↑${fmt(callUsage.input)} ↓${fmt(callUsage.output)}`,
+    win ? `ctx ${fmt(used)}/${fmt(win)} ${Number.isFinite(ctxPct) ? ctxPct : "n/a"}%` : "ctx n/a",
+    label,
+  ];
+
+  const cost = opts.showCost ? costFmt(us.turnUsd) : undefined;
+  if (cost) parts.splice(2, 0, cost);
+  const dur = opts.showDuration ? durFmt(us.durationMs) : undefined;
+  if (dur) parts.splice(cost ? 3 : 2, 0, dur);
+
+  if (us.fallbackUsed) {
+    parts.unshift(`⚠️ 降级：${us.requested || "?"} → ${us.resolvedRef || label}`);
+  } else if (typeof us.overrideSource === "string" && /user|manual/i.test(us.overrideSource) && us.resolvedRef) {
+    if (!sameModelRef(us.requested, us.resolvedRef)) parts.unshift(`📌 手动模型：${us.resolvedRef}`);
+  }
+
+  return parts;
+}
+
+// Fallback: llm_output-captured usage with session-entry annotations (v0.4.0 path).
+function buildPartsFromCaptured(usage: Usage, opts: { appendSubagents: boolean; cacheMs: number }): string[] {
   const label = modelLabel(usage.provider, usage.model);
   const cfgWin = contextWindowFromConfig(usage.provider, usage.model);
   const win = usage.contextTokenBudget && usage.contextTokenBudget > 0 ? usage.contextTokenBudget : cfgWin;
@@ -265,12 +359,11 @@ function hasMetricsFooter(content: string): boolean {
   return content.includes("↑") && (content.includes("%ctx") || /\bctx\s+(?:\d|n\/a)/.test(content));
 }
 
-// Plain-text append with staged shrink near the limit (v0.4.0: no italic markdown).
+// Plain-text append with staged shrink near the limit.
 function appendFooter(content: string, footer: string): string {
   if (hasMetricsFooter(content)) return content;
   const line = `\n\n${footer}`;
   if (content.length + line.length <= FOOTER_LIMIT) return `${content}${line}`;
-  // Near limit: drop trailing (least essential) parts instead of losing the footer.
   const parts = footer.split(" · ");
   while (parts.length > 2) {
     parts.pop();
@@ -286,7 +379,7 @@ function tryAppend(api: any, event: { content?: unknown }, ctx: any, cfg: Config
     logSkip("no-usage-for-session", { sessionKey: ctx?.sessionKey }, "info");
     return undefined;
   }
-  const parts = buildFooterParts(usage, { appendSubagents: cfg.appendSubagents !== false, cacheMs: cfg.cacheMs ?? 120000 });
+  const parts = buildPartsFromCaptured(usage, { appendSubagents: cfg.appendSubagents !== false, cacheMs: cfg.cacheMs ?? 120000 });
   markFooterConsumed(ctx?.sessionKey);
   const out = appendFooter(String(event.content), parts.join(" · "));
   if (out === String(event.content)) {
@@ -296,10 +389,27 @@ function tryAppend(api: any, event: { content?: unknown }, ctx: any, cfg: Config
   return { content: out };
 }
 
+function channelAllowed(channel: string, ctx: any, cfg: Config): boolean {
+  const enabledChannels = cfg.enabledChannels ?? [];
+  if (enabledChannels.length > 0 && !enabledChannels.includes(channel)) {
+    logSkip("channel-not-enabled", { channel });
+    return false;
+  }
+  if ((cfg.disabledChannels ?? []).includes(channel)) {
+    logSkip("channel-disabled", { channel });
+    return false;
+  }
+  if ((cfg.disabledConversations ?? []).includes(ctx?.conversationId)) {
+    logSkip("conversation-disabled", { conversationId: ctx?.conversationId });
+    return false;
+  }
+  return true;
+}
+
 export default definePluginEntry({
   id: "openclaw-output-metrics-footer",
   name: "OpenClaw Output Metrics Footer",
-  description: "Append compact context/token metrics to OpenClaw channel outputs.",
+  description: "Append compact context/token/cost metrics to OpenClaw channel outputs.",
   register(api) {
     runtimeApi = api;
     const cfg = (api.pluginConfig ?? {}) as Config;
@@ -309,8 +419,6 @@ export default definePluginEntry({
     api.on(
       "llm_output",
       async (event: any, ctx: any) => {
-        // lastAssistant.usage is the single last API call's usage; event.usage
-        // accumulates across all calls in a turn and inflates context %.
         const lastCallUsage = event.lastAssistant?.usage;
         const singleInput = lastCallUsage
           ? n(lastCallUsage.input ?? lastCallUsage.input_tokens ?? lastCallUsage.prompt_tokens ?? lastCallUsage.promptTokens)
@@ -345,23 +453,56 @@ export default definePluginEntry({
       { name: "openclaw-output-metrics-footer-llm-output" },
     );
 
+    // Primary outbound path: normalized reply payloads with per-turn usageState.
+    api.on(
+      "reply_payload_sending",
+      async (event: any, ctx: any) => {
+        const payload = event?.payload;
+        if (!payload || typeof payload !== "object") {
+          logSkip("payload-missing", {});
+          return;
+        }
+        const text = payload.text;
+        if (typeof text !== "string" || !text) {
+          logSkip("payload-no-text", {}); // media-only / caption-less payload
+          return;
+        }
+        const channel = String(event.channel ?? ctx.channelId ?? "");
+        if (!channelAllowed(channel, ctx, cfg)) return;
+        if (hasMetricsFooter(text)) return;
+
+        const runId = event.runId ?? ctx.runId;
+        if (isRunConsumed(runId) || isFooterConsumed(event.sessionKey ?? ctx.sessionKey)) return;
+
+        const us: UsageStateLike | undefined = event.usageState;
+        let out: string | undefined;
+        if (us && typeof us === "object" && (us.usage || us.lastUsage || us.model || us.contextTokenBudget || us.resolvedRef)) {
+          const parts = buildPartsFromUsageState(us, {
+            showCost: cfg.showCost !== false,
+            showDuration: cfg.showDuration !== false,
+          });
+          markRunConsumed(runId);
+          markFooterConsumed(event.sessionKey ?? ctx.sessionKey);
+          const appended = appendFooter(text, parts.join(" · "));
+          if (appended !== text) out = appended;
+          else logSkip("over-limit-after-shrink", { runId, len: text.length }, "info");
+        } else {
+          // usageState absent (durable replay / no run correlation) — captured fallback.
+          const res = tryAppend(api, { content: text }, { sessionKey: event.sessionKey ?? ctx.sessionKey }, cfg);
+          if (res?.content) out = res.content;
+        }
+        if (out === undefined) return;
+        return { payload: { ...payload, text: out } };
+      },
+      { name: "openclaw-output-metrics-footer-reply-payload-sending" },
+    );
+
+    // Fallback outbound path for content-level sends without payloads.
     api.on(
       "message_sending",
       async (event: any, ctx: any) => {
         const channel = String(ctx.channelId ?? event.metadata?.channel ?? "");
-        const enabledChannels = cfg.enabledChannels ?? [];
-        if (enabledChannels.length > 0 && !enabledChannels.includes(channel)) {
-          logSkip("channel-not-enabled", { channel });
-          return;
-        }
-        if ((cfg.disabledChannels ?? []).includes(ctx.channelId)) {
-          logSkip("channel-disabled", { channel });
-          return;
-        }
-        if ((cfg.disabledConversations ?? []).includes(ctx.conversationId)) {
-          logSkip("conversation-disabled", { conversationId: ctx.conversationId });
-          return;
-        }
+        if (!channelAllowed(channel, ctx, cfg)) return;
         if (!event.content || typeof event.content !== "string") {
           logSkip("no-text-content", {});
           return;
@@ -370,19 +511,6 @@ export default definePluginEntry({
         return tryAppend(api, event, ctx, cfg);
       },
       { name: "openclaw-output-metrics-footer-message-sending" },
-    );
-
-    // v0.4.0 keeps this legacy outbound append path for sessions that bypass
-    // message_sending; v0.5.0 removes it in favor of reply_payload_sending.
-    api.on(
-      "before_dispatch",
-      async (event: any, ctx: any) => {
-        if (!event.content || typeof event.content !== "string") return;
-        if (hasMetricsFooter(event.content)) return;
-        if (isFooterConsumed(ctx.sessionKey)) return;
-        return tryAppend(api, event, ctx, cfg);
-      },
-      { name: "openclaw-output-metrics-footer-before-dispatch" },
     );
   },
 });

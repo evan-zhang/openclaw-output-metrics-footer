@@ -1,6 +1,6 @@
 {
   "name": "openclaw-output-metrics-footer",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "description": "Append compact context/token metrics to OpenClaw text channel outputs.",
   "main": "index.ts",
