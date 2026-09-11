@@ -8,6 +8,6 @@
     "additionalProperties": true
   },
   "extensions": [
-    "./index.ts"
+    "./dist/index.js"
   ]
 }
